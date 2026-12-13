@@ -1,0 +1,5 @@
+.env
+*.db
+catalog.json
+__pycache__/
+.venv/
