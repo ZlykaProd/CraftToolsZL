@@ -37,27 +37,68 @@ async def load_catalog():
     if not catalog: raise RuntimeError('Каталог пуст')
     p.write_text(json.dumps(catalog,ensure_ascii=False),encoding='utf8')
 def search(q): return [{'id':k,'name':v} for k,v in catalog.items() if q.casefold() in str(v).casefold() or q==k][:30]
+from fractions import Fraction
+from collections import Counter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+class Create(StatesGroup):
+    name=State()
+    item=State()
+    materials=State()
+def resolve(name):
+    name=name.strip()
+    if name in catalog: return name
+    matches=[k for k,v in catalog.items() if str(v).casefold()==name.casefold()]
+    if len(matches)!=1: raise ValueError('Не найдено однозначное название: '+name+'. Используйте /search и ID.')
+    return matches[0]
+def parse_materials(raw):
+    counts=Counter()
+    for part in raw.split(','):
+        name,sep,qty=part.strip().partition('*')
+        counts[resolve(name)]+=int(qty) if sep else 1
+    return [Material(item=k,qty=v) for k,v in counts.items()]
 async def price(item):
     async with lock:
-        if item in cache and time.monotonic()-cache[item][0]<120: return cache[item][1]
+        if item in cache and time.monotonic()-cache[item][0]<15: return cache[item][1]
+        levels=Counter(); offset=0; complete=True; seen=set()
         async with httpx.AsyncClient(timeout=20) as c:
-            r=await c.get(f'https://eapi.stalzone.com/{REGION}/auction/{item}/history',params={'limit':50},headers={'Client-Id':os.environ['CLIENT_ID'],'Client-Secret':os.environ['CLIENT_SECRET']}); r.raise_for_status()
-        values=[x['price']/x['amount'] for x in r.json()['prices'] if x['amount']>0]; result=round(statistics.median(values),2) if values else None
+            while True:
+                r=await c.get(f'https://eapi.stalzone.com/{REGION}/auction/{item}/lots',params={'limit':200,'offset':offset,'sort':'buyout_price','order':'asc'},headers={'Client-Id':os.environ['CLIENT_ID'],'Client-Secret':os.environ['CLIENT_SECRET']})
+                r.raise_for_status(); data=r.json(); lots=data['lots']
+                fingerprint=json.dumps(lots,sort_keys=True)
+                if fingerprint in seen: complete=False; break
+                seen.add(fingerprint)
+                for lot in lots:
+                    n=lot['amount']; p=lot.get('buyoutPrice')
+                    if n>0 and p and p>0: levels[Fraction(p,n)]+=n
+                offset+=len(lots)
+                if offset>=data['total']: break
+                if not lots or offset>=2000: complete=False; break
+                await asyncio.sleep(.3)
+        rows=[dict(price=float(p),amount=n) for p,n in sorted(levels.items())]
+        result=dict(price=rows[0]['price'] if rows else None,amount=rows[0]['amount'] if rows else 0,levels=rows,complete=complete,updated=int(time.time()))
         cache[item]=(time.monotonic(),result); return result
 async def safe_price(item):
     try: return await price(item)
-    except (httpx.HTTPError,ValueError,KeyError): return None
+    except (httpx.HTTPError,ValueError,KeyError,TypeError): return dict(price=None,amount=None,levels=[],complete=False,error=True)
+def estimate(q,qty):
+    if not q['complete']: return None
+    total=0
+    for level in q['levels']:
+        n=min(qty,level['amount']); total+=n*level['price']; qty-=n
+        if not qty: return round(total,2)
+    return None
 def save(uid,p):
     if p.item not in catalog or any(m.item not in catalog for m in p.materials): raise ValueError('Неизвестный предмет')
     db.execute('INSERT INTO presets(uid,name,item,materials) VALUES(?,?,?,?)',(uid,p.name,p.item,json.dumps([m.model_dump() for m in p.materials]))); db.commit()
 async def listing(uid):
     out=[]
     for i,n,item,raw in db.execute('SELECT id,name,item,materials FROM presets WHERE uid=?',(uid,)).fetchall():
-        sell=await safe_price(item); ms=json.loads(raw); total=0; missing=False
+        quote=await safe_price(item); sell=quote['price']; ms=json.loads(raw); total=0; missing=False
         for m in ms:
-            v=await safe_price(m['item']); m.update(name=catalog.get(m['item'],m['item']),price=v); missing|=v is None; total+=(v or 0)*m['qty']
-        cost=total if ms and not missing else None
-        out.append(dict(id=i,name=n,item=catalog.get(item,item),price=sell,materials=ms,cost=cost,profit=sell-cost if sell is not None and cost is not None else None))
+            q=await safe_price(m['item']); cost=estimate(q,m['qty']); m.update(name=catalog.get(m['item'],m['item']),price=q['price'],amount=q['amount'],quote=q,cost=cost); missing|=cost is None; total+=cost or 0
+        cost=round(total,2) if ms and not missing else None
+        out.append(dict(id=i,name=n,item=catalog.get(item,item),price=sell,quote=quote,materials=ms,cost=cost,profit=round(sell-cost,2) if sell is not None and cost is not None else None))
     return out
 def delete(uid,i): db.execute('DELETE FROM presets WHERE uid=? AND id=?',(uid,i)); db.commit()
 def auth(raw):
@@ -70,6 +111,16 @@ def auth(raw):
 async def home(): return FileResponse(ROOT/'index.html')
 @app.get('/api/search')
 async def api_search(q:str,x_init_data:str=Header('')): auth(x_init_data); return search(q)
+class NamedPreset(BaseModel):
+    name: str
+    item: str
+    materials: str=''
+@app.post('/api/named-presets')
+async def named_save(p:NamedPreset,x_init_data:str=Header('')):
+    uid=auth(x_init_data)
+    try: save(uid,Preset(name=p.name,item=resolve(p.item),materials=parse_materials(p.materials) if p.materials.strip() else []))
+    except ValueError as e: raise HTTPException(400,str(e))
+    return {'ok':True}
 @app.get('/api/presets')
 async def api_list(x_init_data:str=Header('')): return await listing(auth(x_init_data))
 @app.post('/api/presets')
@@ -80,7 +131,8 @@ async def api_save(p:Preset,x_init_data:str=Header('')):
 @app.delete('/api/presets/{i}')
 async def api_delete(i:int,x_init_data:str=Header('')): delete(auth(x_init_data),i); return {'ok':True}
 @dp.message(CommandStart())
-async def start(m:Message):
+async def start(m:Message,state:FSMContext):
+    await state.clear()
     keys=[[KeyboardButton(text='Пресеты'),KeyboardButton(text='Создать пресет')]]
     if WEB.startswith('https://'): keys.append([KeyboardButton(text='Открыть Mini App',web_app=WebAppInfo(url=WEB))])
     await m.answer('CraftTools ZL • '+REGION+'\nВыберите действие. /search название — поиск предметов.',reply_markup=ReplyKeyboardMarkup(keyboard=keys,resize_keyboard=True))
@@ -88,7 +140,33 @@ async def start(m:Message):
 async def find(m:Message):
     q=m.text.partition(' ')[2]; await m.answer('\n'.join(f"{x['name']} — {x['id']}" for x in search(q))[:3900] or 'Нет результатов')
 @dp.message(F.text=='Создать пресет')
-async def help_create(m:Message): await m.answer('Найдите ID через /search название. Затем /save Название | ID готового предмета | ID:количество, ID:количество. Последняя часть необязательна.')
+async def help_create(m:Message,state:FSMContext):
+    await state.clear()
+    await m.answer('Выберите тип пресета',reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='Сохранить предмет')],[KeyboardButton(text='Сохранить крафт предмета')],[KeyboardButton(text='Назад')]],resize_keyboard=True))
+@dp.message(F.text=='Назад')
+async def back(m:Message,state:FSMContext): await start(m,state)
+@dp.message(F.text.in_({'Сохранить предмет','Сохранить крафт предмета'}))
+async def begin(m:Message,state:FSMContext):
+    await state.clear(); await state.update_data(craft=m.text=='Сохранить крафт предмета'); await state.set_state(Create.name); await m.answer('Введите название пресета')
+@dp.message(Create.name,F.text)
+async def set_name(m:Message,state:FSMContext):
+    if not 1<=len(m.text.strip())<=100: await m.answer('Название от 1 до 100 символов'); return
+    await state.update_data(name=m.text.strip()); await state.set_state(Create.item); await m.answer('Введите точное название готового предмета')
+@dp.message(Create.item,F.text)
+async def set_item(m:Message,state:FSMContext):
+    try: item=resolve(m.text)
+    except ValueError as e: await m.answer(str(e)); return
+    d=await state.get_data()
+    if d['craft']:
+        await state.update_data(item=item); await state.set_state(Create.materials); await m.answer('Введите материалы через запятую. Например: Железо*5, Медь*2. Без * количество равно 1.')
+    else:
+        save(m.from_user.id,Preset(name=d['name'],item=item)); await start(m,state); await m.answer('Предмет сохранён')
+@dp.message(Create.materials,F.text)
+async def set_materials(m:Message,state:FSMContext):
+    try:
+        d=await state.get_data(); save(m.from_user.id,Preset(name=d['name'],item=d['item'],materials=parse_materials(m.text)))
+    except ValueError as e: await m.answer(str(e)); return
+    await start(m,state); await m.answer('Крафт сохранён')
 @dp.message(Command('save'))
 async def add(m:Message):
     try:
@@ -103,7 +181,15 @@ async def show(m:Message):
     await m.answer('Получаю цены…'); rows=await listing(m.from_user.id)
     if not rows: await m.answer('Нет пресетов.'); return
     for p in rows:
-        await m.answer(f"{p['name']} • #{p['id']}\nЦена: {p['price']}\nКрафт: {p['cost']}\nРазница: {p['profit']}\nNone — нет данных или материалов.\n/delete {p['id']}")
+        lines=[f"{p['name']} • #{p['id']}",p['item'],quote_text(p['quote'])]
+        for mat in p['materials']: lines.append(f"{mat['name']} × {mat['qty']} — {quote_text(mat['quote'])}")
+        if p['materials']: lines.append(f"Крафт: {p['cost'] if p['cost'] is not None else 'нет данных'}")
+        lines.append(f"/delete {p['id']}")
+        for line in lines: await m.answer(line[:4000])
+def quote_text(q):
+    if q.get('error'): return 'Ошибка API'
+    if not q['levels']: return 'Нет лотов с выкупом'
+    return ('; '.join(f"{x['price']:,.2f} ₽/шт — {x['amount']} шт." for x in q['levels'][:5]))+(' (неполная выборка)' if not q['complete'] else '')
 @dp.message(Command('delete'))
 async def remove(m:Message):
     try: delete(m.from_user.id,int(m.text.partition(' ')[2])); await m.answer('Готово')
